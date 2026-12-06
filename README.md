@@ -45,4 +45,4 @@ LEARNHARNESS_HOST_ROOT=/path/to/learnharness npm test
 
 ## License
 
-MIT (`LICENSE`).
+MPL-2.0 (`LICENSE`).
