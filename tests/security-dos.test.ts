@@ -5,9 +5,14 @@ import { evaluateAst, evaluateMathRequest, parseExpression } from "../src/ast-en
 import {
 	MAX_AST_DEPTH,
 	MAX_AST_NODES,
+	MAX_DIM_EXPONENT,
 	MAX_EVAL_STEPS,
 	MAX_INPUT_LENGTH,
 	MAX_TOTAL_STEPS,
+	MAX_UNIT_DEPTH,
+	MAX_UNIT_EXPONENT,
+	MAX_UNIT_LENGTH,
+	MAX_UNIT_TOKENS,
 	MAX_VARS,
 } from "../src/constants.ts";
 
@@ -53,8 +58,8 @@ describe("EARS-04: Biztonsági injekció, DoS korlátok, variable tiltólista é
 			/lépés|korlát/i,
 		);
 
-		// integrate (steps: 200 => 201 kiértékelés) * 150 művelet (> 30_000 lépés > 25_000) -> DoS elutasítás
-		const heavyIntegrand = "x+" + Array(150).fill("1").join("+");
+		// integrate (oszcilláló nehéz integrandus: 150 művelet * adaptív G7-K15 > 25_000 lépés) -> DoS elutasítás
+		const heavyIntegrand = "cos(400*pi*x)+" + Array(150).fill("0").join("+");
 		assert.throws(
 			() =>
 				evaluateMathRequest({
@@ -167,5 +172,92 @@ describe("EARS-04: Biztonsági injekció, DoS korlátok, variable tiltólista é
 		assert.ok(t1 - t0 < 5, `Gauss integrate(200) túl lassú: ${(t1 - t0).toFixed(2)} ms`);
 		assert.ok(t2 - t1 < 5, `solve_root túl lassú: ${(t2 - t1).toFixed(2)} ms`);
 		assert.ok(t3 - t2 < 5, `eval túl lassú: ${(t3 - t2).toFixed(2)} ms`);
+	});
+
+	it("EARS-UNIT-06: convert_unit DoS korlátok, prototípus-védelem, overflow/underflow, AbortSignal és < 5 ms SLA", () => {
+		assert.equal(MAX_UNIT_LENGTH, 128);
+		assert.equal(MAX_UNIT_DEPTH, 16);
+		assert.equal(MAX_UNIT_TOKENS, 64);
+		assert.equal(MAX_UNIT_EXPONENT, 12);
+		assert.equal(MAX_DIM_EXPONENT, 24);
+
+		// Hossz korlát (> 128)
+		assert.throws(() =>
+			evaluateMathRequest({
+				mode: "convert_unit",
+				expression: "1",
+				fromUnit: "m" + "*1".repeat(65),
+				toUnit: "m",
+			}),
+		);
+
+		// Mélység korlát (17 mély zárójel > 16; 16 még OK)
+		const okDepth = "(".repeat(MAX_UNIT_DEPTH) + "m" + ")".repeat(MAX_UNIT_DEPTH);
+		assert.equal(
+			evaluateMathRequest({ mode: "convert_unit", expression: "2", fromUnit: okDepth, toUnit: "m" }).value,
+			2,
+		);
+		const deepUnit = "(".repeat(MAX_UNIT_DEPTH + 1) + "m" + ")".repeat(MAX_UNIT_DEPTH + 1);
+		assert.throws(() =>
+			evaluateMathRequest({ mode: "convert_unit", expression: "1", fromUnit: deepUnit, toUnit: "m" }),
+		);
+
+		// Token korlát (> 64)
+		const manyTokens = Array(33).fill("1").join("*"); // 33 + 32 = 65 token (> 64), length = 65 <= 128
+		assert.throws(() =>
+			evaluateMathRequest({ mode: "convert_unit", expression: "1", fromUnit: manyTokens, toUnit: "1" }),
+		);
+
+		// Kitevő korlát (±12) és összegzett dimenzió-kitevő korlát (±24)
+		for (const badExp of ["m^13", "m^-13", "m⁻", "m⁺", "(m^12)^3", "m^12*m^12*m"]) {
+			assert.throws(
+				() => evaluateMathRequest({ mode: "convert_unit", expression: "1", fromUnit: badExp, toUnit: "SI" }),
+				/korlát|számjegy/i,
+				`El kell utasítani: ${badExp}`,
+			);
+		}
+
+		// Prototípus-szennyezés és implicit szorzás
+		for (const badUnit of ["__proto__", "constructor", "toString", "valueOf", "hasOwnProperty", "m s"]) {
+			assert.throws(
+				() => evaluateMathRequest({ mode: "convert_unit", expression: "1", fromUnit: badUnit, toUnit: "m" }),
+				`El kell utasítani: ${badUnit}`,
+			);
+		}
+
+		// Túlcsordulás & alulcsordulás
+		assert.throws(() =>
+			evaluateMathRequest({ mode: "convert_unit", expression: "1e308", fromUnit: "km", toUnit: "m" }),
+		);
+		assert.throws(() =>
+			evaluateMathRequest({ mode: "convert_unit", expression: "1e-322", fromUnit: "m", toUnit: "km" }),
+		);
+		assert.throws(() =>
+			evaluateMathRequest({ mode: "convert_unit", expression: "1e-320", fromUnit: "m", toUnit: "Mm" }),
+		);
+
+		// Előre abortált AbortSignal
+		const ac = new AbortController();
+		ac.abort();
+		assert.throws(
+			() =>
+				evaluateMathRequest(
+					{ mode: "convert_unit", expression: "550", fromUnit: "nm", toUnit: "m" },
+					ac.signal,
+				),
+			/megszakít|abort/i,
+		);
+
+		// Bemelegítés után < 5 ms SLA
+		evaluateMathRequest({ mode: "convert_unit", expression: "120", fromUnit: "mmHg", toUnit: "SI" });
+		evaluateMathRequest({ mode: "convert_unit", expression: "8.314e-3", fromUnit: "kJ/(mol*K)", toUnit: "J/(mol*K)" });
+
+		const t0 = performance.now();
+		evaluateMathRequest({ mode: "convert_unit", expression: "120", fromUnit: "mmHg", toUnit: "SI" });
+		evaluateMathRequest({ mode: "convert_unit", expression: "8.314e-3", fromUnit: "kJ/(mol*K)", toUnit: "J/(mol*K)" });
+		evaluateMathRequest({ mode: "convert_unit", expression: "37", fromUnit: "°C", toUnit: "K" });
+		evaluateMathRequest({ mode: "convert_unit", expression: "60000", fromUnit: "rpm", toUnit: "rad/s" });
+		const elapsed = performance.now() - t0;
+		assert.ok(elapsed < 5, `convert_unit batch túl lassú: ${elapsed.toFixed(2)} ms`);
 	});
 });

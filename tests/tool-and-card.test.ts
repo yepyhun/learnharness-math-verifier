@@ -83,6 +83,14 @@ class FakeElement {
 		for (const child of this.children) out.push(...child.findByTag(target));
 		return out;
 	}
+
+	findByClass(cls: string): FakeElement[] {
+		const out: FakeElement[] = [];
+		const classes = this.className.split(/\s+/).filter(Boolean);
+		if (classes.includes(cls)) out.push(this);
+		for (const child of this.children) out.push(...child.findByClass(cls));
+		return out;
+	}
 }
 
 const originalDocument = (globalThis as { document?: unknown }).document;
@@ -135,7 +143,12 @@ describe("EARS-05: Host v0.7.0 backend integráció, valódi séma-validáció �
 		assert.equal(instructions.length, 1);
 		assert.deepEqual(instructions[0]!.agents, ["teacher", "practice"]);
 		assert.equal(instructions[0]!.text, MATH_INSTRUCTIONS);
-		assert.equal(instructions[0]!.text.split("\n").length, 2);
+		assert.equal(instructions[0]!.text.split("\n").length, 4);
+		assert.ok(instructions[0]!.text.includes("convert_unit"));
+		assert.ok(instructions[0]!.text.includes("toUnit: 'SI'"));
+		assert.ok(instructions[0]!.text.includes("E = h*c/λ"));
+		assert.ok(instructions[0]!.text.includes("N_A"));
+		assert.ok(instructions[0]!.text.includes("ω = 2*pi*f"));
 
 		assert.equal(toolRegs.length, 1);
 		assert.deepEqual(toolRegs[0]!.agents, ["teacher", "practice"]);
@@ -200,6 +213,32 @@ describe("EARS-05: Host v0.7.0 backend integráció, valódi séma-validáció �
 		assert.equal(validator.Check({ expression: "2 + 2", unknownField: true }), false);
 		assert.equal(validator.Check({ expression: "2 + 2", mode: "exec" }), false);
 		assert.equal(validator.Check({ expression: "sin(x)", mode: "integrate", steps: 999 }), false);
+		// W5: üres/hibás variable és páratlan steps elutasítása sémával
+		assert.equal(validator.Check({ expression: "x", variable: "" }), false);
+		assert.equal(validator.Check({ expression: "x", variable: "1x" }), false);
+		assert.equal(validator.Check({ expression: "x", steps: 99 }), false);
+
+		// EARS-UNIT-01: convert_unit séma-validáció
+		assert.equal(
+			validator.Check({ mode: "convert_unit", expression: "550", fromUnit: "nm", toUnit: "m" }),
+			true,
+		);
+		assert.equal(
+			validator.Check({ mode: "convert_unit", expression: "120", fromUnit: "mmHg", toUnit: "SI" }),
+			true,
+		);
+		assert.equal(
+			validator.Check({ mode: "convert_unit", expression: "550", fromUnit: "", toUnit: "m" }),
+			false,
+		);
+		assert.equal(
+			validator.Check({ mode: "convert_unit", expression: "550", fromUnit: "nm", toUnit: "x".repeat(129) }),
+			false,
+		);
+		assert.equal(
+			validator.Check({ mode: "convert_unit", expression: "550", fromUnit: "nm", toUnit: "m", extra: 1 }),
+			false,
+		);
 	});
 
 	it("main.ts és tool-card.ts minden állapotot 1 sorban, 0 innerHTML-lel és AbortController takarítással renderel", () => {
@@ -343,5 +382,377 @@ describe("EARS-05: Host v0.7.0 backend integráció, valódi séma-validáció �
 
 		if (typeof disposeFrontend === "function") disposeFrontend();
 		assert.equal(unregCount, 1);
+	});
+
+	it("EARS-FIX-04/05: tool szöveg veszteségmentes & nem-konvergált FIGYELEM, tool-card borostyán figyelmeztetés, backend részleges aktiválási cleanup", async () => {
+		// 1) W4: backend.ts registerTools kivétel esetén visszavonja registerInstructions-t
+		let unregInstCalls = 0;
+		const failingCtx = {
+			registerInstructions() {
+				return () => {
+					unregInstCalls += 1;
+				};
+			},
+			registerTools() {
+				throw new Error("registerTools boom");
+			},
+		} as unknown as PluginBackendContext;
+
+		assert.throws(() => activateBackend(failingCtx), /registerTools boom/);
+		assert.equal(unregInstCalls, 1, "registerTools hiba esetén unregInstructions()-t pontosan egyszer kell hívni");
+
+		// 2) B4 + B3 + W1: tool.execute szöveges kimenete veszteségmentes és nem-konvergált esetnél FIGYELEM
+		const toolRegs: PluginTools[] = [];
+		const okCtx = {
+			registerInstructions: () => () => undefined,
+			registerTools(item: PluginTools) {
+				toolRegs.push(item);
+				return () => undefined;
+			},
+		} as unknown as PluginBackendContext;
+		const cleanup = activateBackend(okCtx);
+		try {
+			const tool = toolRegs[0]!.create({ chatId: "c-v110", agent: "teacher" })[0]!;
+			const bigRootOut = await tool.execute("tc-big", {
+				mode: "solve_root",
+				expression: "x - 1000000000001",
+				lower: 0,
+				upper: 2000000000003,
+			});
+			const bigText = (bigRootOut.content[0] as { text: string }).text;
+			assert.ok(bigText.includes("1000000000001"), `Ágens-szövegnek pontos számjegyeket kell tartalmaznia: ${bigText}`);
+			assert.ok(bigText.includes("(≈ "), `Kerekített tudományos alaknál ≈ jelölés kell: ${bigText}`);
+
+			const jumpOut = await tool.execute("tc-jump", {
+				mode: "solve_root",
+				expression: "floor(x) - 0.5",
+				lower: 0,
+				upper: 2,
+			});
+			const jumpText = (jumpOut.content[0] as { text: string }).text;
+			assert.ok(/FIGYELEM/i.test(jumpText), `Nem konvergált gyöknél FIGYELEM kell: ${jumpText}`);
+			assert.ok(/nem hitelesített/i.test(jumpText));
+			assert.ok(/konvergált: nem/i.test(jumpText));
+
+			const oscOut = await tool.execute("tc-osc", {
+				mode: "integrate",
+				expression: "cos(400 * pi * x)",
+				lower: 0,
+				upper: 1,
+				steps: 100,
+			});
+			const oscText = (oscOut.content[0] as { text: string }).text;
+			assert.ok(/FIGYELEM/i.test(oscText), `Nem konvergált integrálnál FIGYELEM kell: ${oscText}`);
+			assert.ok(/nem hitelesített/i.test(oscText));
+			assert.ok(/konvergált: nem/i.test(oscText));
+		} finally {
+			cleanup();
+		}
+
+		// 3) W1 + B4: tool-card nem-konvergált borostyán kártya (solve_root + integrate) & details.value nélküli fallback
+		installFakeDocument();
+		const renderers: PluginToolRenderer[] = [];
+		const disposeFrontend = activateFrontend({
+			registerToolRenderer(r: PluginToolRenderer) {
+				renderers.push(r);
+				return () => undefined;
+			},
+		} as unknown as PluginFrontendContext);
+
+		try {
+			const mount = renderers[0]!.mount;
+
+			for (const mode of ["solve_root", "integrate"] as const) {
+				const container = new FakeElement("div");
+				const ac = new AbortController();
+				const warnMsg =
+					mode === "solve_root"
+						? "Szakadás, pólus vagy lebegőpontos stagnálás gyanúja."
+						: "Az adaptív integrálás nem konvergált.";
+				mount(container as unknown as HTMLElement, {
+					toolName: "math_calculate",
+					toolCallId: `tc-warn-${mode}`,
+					input: { expression: mode === "solve_root" ? "floor(x) - 0.5" : "cos(400*pi*x)", mode },
+					state: "output-available",
+					result: {
+						content: [{ type: "text", text: "warn" }],
+						isError: false,
+						details:
+							mode === "solve_root"
+								? {
+										mode: "solve_root",
+										expression: "floor(x) - 0.5",
+										value: 1,
+										formatted: { decimal: "1", scientific: "1.000000e+0" },
+										constantsUsed: {},
+										varsUsed: {},
+										variable: "x",
+										lower: 0,
+										upper: 2,
+										residual: -0.5,
+										iterations: 53,
+										converged: false,
+										warning: warnMsg,
+									}
+								: {
+										mode: "integrate",
+										expression: "cos(400*pi*x)",
+										value: 0.123,
+										formatted: { decimal: "0.123", scientific: "1.230000e-1" },
+										constantsUsed: {},
+										varsUsed: {},
+										variable: "x",
+										lower: 0,
+										upper: 1,
+										steps: 100,
+										panels: 49,
+										errorEstimate: 0.25,
+										converged: false,
+										warning: warnMsg,
+									},
+					},
+					signal: ac.signal,
+				});
+
+				assert.equal(container.findByClass("mv-card-warn").length, 1, `${mode}: mv-card-warn kötelező`);
+				assert.equal(container.findByClass("mv-dot-warn").length, 1, `${mode}: mv-dot-warn kötelező`);
+				assert.equal(container.findByClass("mv-dot-ok").length, 0, `${mode}: mv-dot-ok tilos nem-konvergáltnál`);
+				assert.equal(container.findByClass("mv-badge-warn").length, 1, `${mode}: mv-badge-warn kötelező`);
+				assert.equal(container.findByClass("mv-warn-line").length, 1, `${mode}: mv-warn-line mindig látható`);
+				const initialText = container.collectText();
+				assert.ok(initialText.includes("nem konvergált"), `${mode}: 'nem konvergált' látható kell legyen`);
+				assert.ok(initialText.includes("≈"), `${mode}: '≈' jel kötelező`);
+				assert.ok(initialText.includes(warnMsg), `${mode}: warning szöveg lenyitás nélkül látható kell legyen`);
+
+				if (mode === "integrate") {
+					const btn = container.findByTag("button")[0];
+					assert.ok(btn);
+					btn.click();
+					const expandedText = container.collectText();
+					assert.ok(expandedText.includes("lépés: 100"), "integrate részletekben 'lépés:' meg kell maradjon");
+					assert.ok(expandedText.includes("panel: 49"), "integrate részletekben 'panel:' meg kell jelenjen");
+					assert.ok(expandedText.includes("becsült hiba:"), "integrate részletekben 'becsült hiba:' meg kell jelenjen");
+				}
+			}
+
+			// details.value nélküli fallback (csak formatted) nem omolhat össze
+			const fallbackContainer = new FakeElement("div");
+			const acFallback = new AbortController();
+			mount(fallbackContainer as unknown as HTMLElement, {
+				toolName: "math_calculate",
+				toolCallId: "tc-fallback",
+				input: { expression: "2 + 2" },
+				state: "output-available",
+				output: {
+					mode: "eval",
+					expression: "2 + 2",
+					formatted: { decimal: "4", scientific: "4.000000e+0" },
+				},
+				signal: acFallback.signal,
+			});
+			const fallbackTxt = fallbackContainer.collectText();
+			assert.ok(fallbackTxt.includes("4"));
+			assert.ok(fallbackTxt.includes("(4.000000e+0)"));
+		} finally {
+			if (typeof disposeFrontend === "function") disposeFrontend();
+		}
+	});
+
+	it("EARS-UNIT-06: tool.execute és tool-card.ts convert_unit render (streaming/részleges, ok+Részletek, affin, hiba) 0 undefined és 0 innerHTML", async () => {
+		const toolRegs: PluginTools[] = [];
+		const disposeBackend = activateBackend({
+			registerInstructions: () => () => undefined,
+			registerTools(item: PluginTools) {
+				toolRegs.push(item);
+				return () => undefined;
+			},
+		} as unknown as PluginBackendContext);
+
+		try {
+			const tool = toolRegs[0]!.create({ chatId: "c-unit", agent: "teacher" })[0]!;
+			const convOut = await tool.execute("tc-u1", {
+				mode: "convert_unit",
+				expression: "550",
+				fromUnit: "nm",
+				toUnit: "m",
+			});
+			const convText = (convOut.content[0] as { text: string }).text;
+			assert.ok(convText.includes("550 nm = 5.5e-7 m"), `Várt convert_unit szöveg: ${convText}`);
+			assert.ok(convText.includes("dimenzió: [L]"));
+			assert.ok(convText.includes("szorzó: ×1e-9"));
+
+			const affineOut = await tool.execute("tc-u2", {
+				mode: "convert_unit",
+				expression: "37",
+				fromUnit: "°C",
+				toUnit: "SI",
+			});
+			const affineText = (affineOut.content[0] as { text: string }).text;
+			assert.ok(affineText.includes("37 °C = 310.15 K"));
+			assert.ok(affineText.includes("affin átváltás"));
+
+			const exprOut = await tool.execute("tc-u3", {
+				mode: "convert_unit",
+				expression: "120 * 1.1",
+				fromUnit: "mmHg",
+				toUnit: "kPa",
+			});
+			const exprText = (exprOut.content[0] as { text: string }).text;
+			assert.ok(exprText.includes("120 * 1.1 (= 132) mmHg ="));
+		} finally {
+			disposeBackend();
+		}
+
+		installFakeDocument();
+		const renderers: PluginToolRenderer[] = [];
+		const disposeFrontend = activateFrontend({
+			registerToolRenderer(r: PluginToolRenderer) {
+				renderers.push(r);
+				return () => undefined;
+			},
+		} as unknown as PluginFrontendContext);
+
+		try {
+			const mount = renderers[0]!.mount;
+
+			// 1) input-streaming részleges input (hiányzó fromUnit/toUnit -> 0 "undefined"!)
+			{
+				const container = new FakeElement("div");
+				const ac = new AbortController();
+				mount(container as unknown as HTMLElement, {
+					toolName: "math_calculate",
+					toolCallId: "tc-u-stream-partial",
+					input: { mode: "convert_unit", expression: "550" },
+					state: "input-streaming",
+					signal: ac.signal,
+				});
+				const txt = container.collectText();
+				assert.ok(txt.includes("⇄"));
+				assert.ok(txt.includes("550"));
+				assert.ok(txt.includes("Átváltás..."));
+				assert.equal(txt.includes("undefined"), false, `Nem szerepelhet "undefined": ${txt}`);
+			}
+
+			// 2) input-available teljes input
+			{
+				const container = new FakeElement("div");
+				const ac = new AbortController();
+				mount(container as unknown as HTMLElement, {
+					toolName: "math_calculate",
+					toolCallId: "tc-u-avail",
+					input: { mode: "convert_unit", expression: "550", fromUnit: "nm", toUnit: "m" },
+					state: "input-available",
+					signal: ac.signal,
+				});
+				const txt = container.collectText();
+				assert.ok(txt.includes("⇄"));
+				assert.ok(txt.includes("550 nm → m"));
+				assert.ok(txt.includes("Átváltás..."));
+			}
+
+			// 3) output-available sikeres 1-soros kártya + Részletek lenyitás
+			{
+				const container = new FakeElement("div");
+				const ac = new AbortController();
+				mount(container as unknown as HTMLElement, {
+					toolName: "math_calculate",
+					toolCallId: "tc-u-ok",
+					input: { mode: "convert_unit", expression: "550", fromUnit: "nm", toUnit: "m" },
+					state: "output-available",
+					result: {
+						content: [{ type: "text", text: "550 nm = 5.5e-7 m" }],
+						isError: false,
+						details: {
+							mode: "convert_unit",
+							expression: "550",
+							inputValue: 550,
+							inputFormatted: { decimal: "550", scientific: "5.500000e+2" },
+							value: 5.5e-7,
+							formatted: { decimal: "5.5e-7", scientific: "5.500000e-7" },
+							fromUnit: "nm",
+							toUnit: "m",
+							siCanonical: "m",
+							dimension: "[L]",
+							dimensionVector: [1, 0, 0, 0, 0, 0, 0, 0, 0],
+							conversionFactor: 1e-9,
+							constantsUsed: {},
+							varsUsed: {},
+						},
+					},
+					signal: ac.signal,
+				});
+				const txt = container.collectText();
+				assert.ok(txt.includes("⇄"));
+				assert.ok(txt.includes("550 nm"));
+				assert.ok(txt.includes("="));
+				assert.ok(txt.includes("5.5e-7 m"));
+				assert.ok(txt.includes("(5.500000e-7)"));
+				assert.equal(txt.includes("undefined"), false);
+
+				const btn = container.findByTag("button")[0];
+				assert.ok(btn, "Részletek gomb meg kell jelenjen");
+				btn.click();
+				const expanded = container.collectText();
+				assert.ok(expanded.includes("dimenzió: [L]"));
+				assert.ok(expanded.includes("SI: [1, 0, 0, 0, 0, 0, 0, 0, 0]"));
+				assert.ok(expanded.includes("szorzó: ×1e-9"));
+			}
+
+			// 4) output-available affin kártya
+			{
+				const container = new FakeElement("div");
+				const ac = new AbortController();
+				mount(container as unknown as HTMLElement, {
+					toolName: "math_calculate",
+					toolCallId: "tc-u-affine",
+					input: { mode: "convert_unit", expression: "37", fromUnit: "°C", toUnit: "K" },
+					state: "output-available",
+					output: {
+						mode: "convert_unit",
+						expression: "37",
+						inputValue: 37,
+						inputFormatted: { decimal: "37", scientific: "3.700000e+1" },
+						value: 310.15,
+						formatted: { decimal: "310.15", scientific: "3.101500e+2" },
+						fromUnit: "°C",
+						toUnit: "K",
+						siCanonical: "K",
+						dimension: "[Θ]",
+						dimensionVector: [0, 0, 0, 0, 1, 0, 0, 0, 0],
+						isAffine: true,
+						constantsUsed: {},
+						varsUsed: {},
+					},
+					signal: ac.signal,
+				});
+				const btn = container.findByTag("button")[0];
+				assert.ok(btn);
+				btn.click();
+				const expanded = container.collectText();
+				assert.ok(expanded.includes("affin hőmérséklet-átváltás"));
+				assert.equal(expanded.includes("szorzó:"), false);
+			}
+
+			// 5) output-error kártya
+			{
+				const container = new FakeElement("div");
+				const ac = new AbortController();
+				mount(container as unknown as HTMLElement, {
+					toolName: "math_calculate",
+					toolCallId: "tc-u-err",
+					input: { mode: "convert_unit", expression: "550", fromUnit: "nm", toUnit: "J" },
+					state: "output-error",
+					errorText: 'Nem átváltható mértékegységek: "nm" [L] ≠ "J" [M·L²·T⁻²].',
+					signal: ac.signal,
+				});
+				const txt = container.collectText();
+				assert.ok(txt.includes("⇄"));
+				assert.ok(txt.includes("550 nm → J"));
+				assert.ok(txt.includes("[L]"));
+				assert.equal(txt.includes("undefined"), false);
+			}
+		} finally {
+			if (typeof disposeFrontend === "function") disposeFrontend();
+		}
 	});
 });

@@ -34,7 +34,7 @@ describe("EARS-06: 0-dep build, host parsePluginManifest, statikus biztonsági &
 
 		const parsedSrc = parsePluginManifest(srcManifest, "math-verifier", "0.7.0");
 		assert.equal(parsedSrc.id, "math-verifier");
-		assert.equal(parsedSrc.version, "1.0.0");
+		assert.equal(parsedSrc.version, "1.2.0");
 		assert.equal(parsedSrc.apiVersion, 1);
 		assert.equal(parsedSrc.main, "main.js");
 		assert.equal(parsedSrc.backend, "backend.cjs");
@@ -47,7 +47,7 @@ describe("EARS-06: 0-dep build, host parsePluginManifest, statikus biztonsági &
 	it("statikus biztonsági & adatvédelmi szkenner: 0 tiltott sink, 0 külső dep, 0 Node builtin, 0 személyes adat", () => {
 		const pkg = JSON.parse(fs.readFileSync(path.join(PROJECT_ROOT, "package.json"), "utf8"));
 		assert.deepEqual(pkg.dependencies ?? {}, {});
-		assert.equal(pkg.version, "1.0.0");
+		assert.equal(pkg.version, "1.2.0");
 
 		const buildScript = fs.readFileSync(path.join(PROJECT_ROOT, "scripts", "build.mjs"), "utf8");
 		assert.ok(
@@ -113,7 +113,7 @@ describe("EARS-06: 0-dep build, host parsePluginManifest, statikus biztonsági &
 		}
 	});
 
-	it("built dist/backend.cjs betölthető és mind a 3 módban hibátlanul fut", async () => {
+	it("built dist/backend.cjs betölthető és mind a 4 módban (beleértve convert_unit + toUnit: 'SI') hibátlanul fut", async () => {
 		const distBackendPath = path.join(PROJECT_ROOT, "dist", "backend.cjs");
 		assert.equal(fs.existsSync(distBackendPath), true, "dist/backend.cjs hiányzik");
 
@@ -155,6 +155,25 @@ describe("EARS-06: 0-dep build, host parsePluginManifest, statikus biztonsági &
 				steps: 200,
 			});
 			assert.ok(Math.abs((intOut.details as { value: number }).value - 0.682689492137) < 1e-8);
+
+			const unitOut = await tool.execute("s4", {
+				mode: "convert_unit",
+				expression: "550",
+				fromUnit: "nm",
+				toUnit: "m",
+			});
+			assert.equal((unitOut.details as { value: number }).value, 5.5e-7);
+
+			const siOut = await tool.execute("s5", {
+				mode: "convert_unit",
+				expression: "120",
+				fromUnit: "mmHg",
+				toUnit: "SI",
+			});
+			const siDetails = siOut.details as { value: number; toUnit: string; siCanonical: string };
+			assert.ok(Math.abs(siDetails.value - 15998.6864898) < 1e-9);
+			assert.equal(siDetails.toUnit, "kg·m⁻¹·s⁻² (Pa)");
+			assert.equal(siDetails.siCanonical, "kg·m⁻¹·s⁻²");
 		} finally {
 			if (typeof dispose === "function") dispose();
 		}

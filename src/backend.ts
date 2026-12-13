@@ -6,10 +6,16 @@ export function activate(ctx: PluginBackendContext): () => void {
 		agents: [...MATH_AGENT_KINDS],
 		text: MATH_INSTRUCTIONS,
 	});
-	const unregTools = ctx.registerTools({
-		agents: [...MATH_AGENT_KINDS],
-		create: () => [createMathCalculateTool()],
-	});
+	let unregTools: () => void;
+	try {
+		unregTools = ctx.registerTools({
+			agents: [...MATH_AGENT_KINDS],
+			create: () => [createMathCalculateTool()],
+		});
+	} catch (error) {
+		unregInstructions();
+		throw error;
+	}
 
 	return () => {
 		unregTools();

@@ -1,6 +1,7 @@
 import {
 	BUILTIN_CONSTANTS,
 	DEFAULT_INTEGRATE_STEPS,
+	DEFAULT_INTEGRATE_TOLERANCE,
 	DEFAULT_SOLVE_TOLERANCE,
 	FORBIDDEN_IDENTIFIERS,
 	formatNumberPair,
@@ -12,6 +13,7 @@ import {
 	MAX_INTEGRATE_STEPS,
 	MAX_SOLVE_ITERATIONS,
 	MAX_SOLVE_TOLERANCE,
+	MAX_STATS_ARGS,
 	MAX_TOTAL_STEPS,
 	MAX_VARS,
 	MIN_INTEGRATE_STEPS,
@@ -20,8 +22,9 @@ import {
 	VARIABLE_NAME_PATTERN,
 	type FormattedNumberPair,
 } from "./constants.ts";
+import { convertUnitValue, type DimVec } from "./unit-engine.ts";
 
-export type MathMode = "eval" | "solve_root" | "integrate";
+export type MathMode = "eval" | "solve_root" | "integrate" | "convert_unit";
 
 export interface MathRequest {
 	expression: string;
@@ -33,6 +36,8 @@ export interface MathRequest {
 	tolerance?: number;
 	steps?: number;
 	maxIterations?: number;
+	fromUnit?: string;
+	toUnit?: string;
 }
 
 export interface UsedConstant {
@@ -60,6 +65,18 @@ export interface MathResult {
 	bracketWidth?: number;
 	converged?: boolean;
 	steps?: number;
+	panels?: number;
+	errorEstimate?: number;
+	warning?: string;
+	inputValue?: number;
+	inputFormatted?: FormattedNumberPair;
+	fromUnit?: string;
+	toUnit?: string;
+	siCanonical?: string;
+	dimension?: string;
+	dimensionVector?: DimVec;
+	conversionFactor?: number;
+	isAffine?: boolean;
 }
 
 export interface StepBudget {
@@ -126,11 +143,18 @@ function tokenize(input: string): Token[] {
 
 		if (isDigit(code) || (code === 46 && i + 1 < len && isDigit(input.charCodeAt(i + 1)))) {
 			let hasDot = false;
-			while (i < len && isDigit(input.charCodeAt(i))) i += 1;
+			let hasNonZeroMantissaDigit = false;
+			while (i < len && isDigit(input.charCodeAt(i))) {
+				if (input.charCodeAt(i) !== 48) hasNonZeroMantissaDigit = true;
+				i += 1;
+			}
 			if (i < len && input.charCodeAt(i) === 46) {
 				hasDot = true;
 				i += 1;
-				while (i < len && isDigit(input.charCodeAt(i))) i += 1;
+				while (i < len && isDigit(input.charCodeAt(i))) {
+					if (input.charCodeAt(i) !== 48) hasNonZeroMantissaDigit = true;
+					i += 1;
+				}
 			}
 			if (i < len && input.charCodeAt(i) === 46) {
 				throw new Error(`Érvénytelen számformátum (több tizedespont) a(z) ${i + 1}. pozíción.`);
@@ -156,6 +180,11 @@ function tokenize(input: string): Token[] {
 			const value = Number(raw);
 			if (!Number.isFinite(value)) {
 				throw new Error(`A számliterál túlcsordul (nem véges): "${raw}" a(z) ${start + 1}. pozíción.`);
+			}
+			if (value === 0 && hasNonZeroMantissaDigit) {
+				throw new Error(
+					`A számliterál alulcsordul (IEEE-754 0-ra kerekítődött): "${raw}" a(z) ${start + 1}. pozíción.`,
+				);
 			}
 			tokens.push({ kind: "number", pos: start, text: raw, value });
 			continue;
@@ -406,6 +435,106 @@ function assertFinite(value: number, context: string): number {
 	return value;
 }
 
+function requireStatsArity(name: string, args: number[], minArgs: number): void {
+	if (args.length < minArgs) {
+		throw new Error(`A(z) ${name}() függvény legalább ${minArgs} argumentumot vár (${args.length} kapott).`);
+	}
+	if (args.length > MAX_STATS_ARGS) {
+		throw new Error(
+			`A(z) ${name}() függvény legfeljebb ${MAX_STATS_ARGS} argumentumot fogad el (${args.length} kapott).`,
+		);
+	}
+}
+
+function neumaierSum(values: readonly number[], context: string): number {
+	let sum = 0;
+	let comp = 0;
+	for (let i = 0; i < values.length; i += 1) {
+		const x = values[i]!;
+		const t = sum + x;
+		if (!Number.isFinite(t)) {
+			throw new Error(`Nem véges eredmény (${String(t)}): ${context}.`);
+		}
+		if (Math.abs(sum) >= Math.abs(x)) {
+			comp += sum - t + x;
+		} else {
+			comp += x - t + sum;
+		}
+		sum = t;
+	}
+	return assertFinite(sum + comp, context);
+}
+
+function computeMaxAbs(values: readonly number[]): number {
+	let m = 0;
+	for (let i = 0; i < values.length; i += 1) {
+		const a = Math.abs(values[i]!);
+		if (a > m) m = a;
+	}
+	return m;
+}
+
+function computeMean(args: readonly number[]): number {
+	const maxAbs = computeMaxAbs(args);
+	if (maxAbs === 0) return 0;
+	if (maxAbs > 1e150 || maxAbs < 1e-150) {
+		const scaled = new Array<number>(args.length);
+		for (let i = 0; i < args.length; i += 1) {
+			scaled[i] = args[i]! / maxAbs;
+		}
+		return assertFinite((neumaierSum(scaled, "mean()") / args.length) * maxAbs, "mean()");
+	}
+	return assertFinite(neumaierSum(args, "mean()") / args.length, "mean()");
+}
+
+function computeSpread(args: readonly number[], sample: boolean, wantStd: boolean, name: string): number {
+	if (!sample && args.length === 1) return 0;
+	const maxAbs = computeMaxAbs(args);
+	if (maxAbs === 0) return 0;
+
+	const usePreScale = maxAbs > 1e150 || maxAbs < 1e-150;
+	const preScale = usePreScale ? maxAbs : 1;
+	const xs = usePreScale ? args.map((v) => v / preScale) : args;
+	const mean = neumaierSum(xs, `${name}()`) / xs.length;
+
+	const diffs = new Array<number>(xs.length);
+	let diffScale = 0;
+	for (let i = 0; i < xs.length; i += 1) {
+		const d = xs[i]! - mean;
+		diffs[i] = d;
+		const ad = Math.abs(d);
+		if (ad > diffScale) diffScale = ad;
+	}
+	if (diffScale === 0) return 0;
+
+	const sq = new Array<number>(xs.length);
+	for (let i = 0; i < xs.length; i += 1) {
+		const nd = diffs[i]! / diffScale;
+		sq[i] = nd * nd;
+	}
+	const sumSq = neumaierSum(sq, `${name}()`);
+	const denom = sample ? xs.length - 1 : xs.length;
+	const meanSq = sumSq / denom;
+
+	if (wantStd) {
+		const scaledStd = diffScale * Math.sqrt(meanSq);
+		return assertFinite(usePreScale ? scaledStd * preScale : scaledStd, `${name}()`);
+	}
+	const scaledVar = diffScale * meanSq * diffScale;
+	if (scaledVar === 0) return 0;
+	return assertFinite(usePreScale ? scaledVar * preScale * preScale : scaledVar, `${name}()`);
+}
+
+const VARIADIC_BUDGET_FUNCTIONS: ReadonlySet<string> = new Set([
+	"min",
+	"max",
+	"sum",
+	"mean",
+	"var",
+	"stdev",
+	"pstdev",
+]);
+
 const BUILTIN_FUNCTIONS = new Map<string, BuiltinFn>([
 	[
 		"sqrt",
@@ -511,6 +640,31 @@ const BUILTIN_FUNCTIONS = new Map<string, BuiltinFn>([
 		},
 	],
 	[
+		"arcsin",
+		(args) => {
+			requireArity("arcsin", args, 1);
+			const x = args[0]!;
+			if (x < -1 || x > 1) throw new Error(`Tartományhiba: arcsin(${x}) csak [-1, 1] intervallumon értelmezett.`);
+			return Math.asin(x);
+		},
+	],
+	[
+		"arccos",
+		(args) => {
+			requireArity("arccos", args, 1);
+			const x = args[0]!;
+			if (x < -1 || x > 1) throw new Error(`Tartományhiba: arccos(${x}) csak [-1, 1] intervallumon értelmezett.`);
+			return Math.acos(x);
+		},
+	],
+	[
+		"arctan",
+		(args) => {
+			requireArity("arctan", args, 1);
+			return Math.atan(args[0]!);
+		},
+	],
+	[
 		"sinh",
 		(args) => {
 			requireArity("sinh", args, 1);
@@ -556,14 +710,16 @@ const BUILTIN_FUNCTIONS = new Map<string, BuiltinFn>([
 		"deg2rad",
 		(args) => {
 			requireArity("deg2rad", args, 1);
-			return (args[0]! * Math.PI) / 180;
+			const x = args[0]!;
+			return Math.abs(x) > 1e300 ? (x / 180) * Math.PI : (x * Math.PI) / 180;
 		},
 	],
 	[
 		"rad2deg",
 		(args) => {
 			requireArity("rad2deg", args, 1);
-			return (args[0]! * 180) / Math.PI;
+			const x = args[0]!;
+			return Math.abs(x) > 1e300 ? (x / Math.PI) * 180 : (x * 180) / Math.PI;
 		},
 	],
 	[
@@ -618,6 +774,41 @@ const BUILTIN_FUNCTIONS = new Map<string, BuiltinFn>([
 				if (args[i]! > best) best = args[i]!;
 			}
 			return best;
+		},
+	],
+	[
+		"sum",
+		(args) => {
+			requireStatsArity("sum", args, 1);
+			return neumaierSum(args, "sum()");
+		},
+	],
+	[
+		"mean",
+		(args) => {
+			requireStatsArity("mean", args, 1);
+			return computeMean(args);
+		},
+	],
+	[
+		"var",
+		(args) => {
+			requireStatsArity("var", args, 2);
+			return computeSpread(args, true, false, "var");
+		},
+	],
+	[
+		"stdev",
+		(args) => {
+			requireStatsArity("stdev", args, 2);
+			return computeSpread(args, true, true, "stdev");
+		},
+	],
+	[
+		"pstdev",
+		(args) => {
+			requireStatsArity("pstdev", args, 1);
+			return computeSpread(args, false, true, "pstdev");
 		},
 	],
 ]);
@@ -753,7 +944,7 @@ export function evaluateAst(
 				if (!fn) {
 					throw new Error(`Ismeretlen függvény: "${node.name}".`);
 				}
-				if ((node.name === "min" || node.name === "max") && node.args.length > 1) {
+				if (VARIADIC_BUDGET_FUNCTIONS.has(node.name) && node.args.length > 1) {
 					for (let i = 1; i < node.args.length; i += 1) {
 						consumeStep(budget, evalStartSteps);
 					}
@@ -784,6 +975,97 @@ function requireFiniteBound(value: unknown, name: string): number {
 	return value;
 }
 
+function validateTolerance(value: unknown, fallback: number): number {
+	const tolerance = value ?? fallback;
+	if (
+		typeof tolerance !== "number" ||
+		!Number.isFinite(tolerance) ||
+		tolerance < MIN_SOLVE_TOLERANCE ||
+		tolerance > MAX_SOLVE_TOLERANCE
+	) {
+		throw new Error(
+			`A tolerance ${MIN_SOLVE_TOLERANCE} és ${MAX_SOLVE_TOLERANCE} közötti véges szám legyen.`,
+		);
+	}
+	return tolerance;
+}
+
+function safeWidth(lo: number, hi: number): number {
+	const w = hi - lo;
+	return Number.isFinite(w) ? w : Number.MAX_VALUE;
+}
+
+function safeSpan(fa: number, fb: number): number {
+	const s = Math.abs(fa) + Math.abs(fb);
+	return Number.isFinite(s) ? s : Number.MAX_VALUE;
+}
+
+function safeMidpoint(lo: number, hi: number): number {
+	return (lo < 0) !== (hi < 0) ? (lo + hi) / 2 : lo + (hi - lo) / 2;
+}
+
+function hasContinuousShrink(
+	spanHistory: readonly number[],
+	currentSpan: number,
+	fTol: number,
+	fInitScale: number,
+): boolean {
+	const noiseFloor = Math.min(fTol, 128 * Number.EPSILON * fInitScale);
+	if (currentSpan <= noiseFloor) {
+		return true;
+	}
+	const n = spanHistory.length;
+	if (n <= 1) {
+		return false;
+	}
+	const checkWindow = (k: number): boolean => {
+		const anchor = spanHistory[n - 1 - k]!;
+		if (anchor === 0) return currentSpan === 0;
+		return currentSpan <= anchor * Math.pow(0.5, k / 6);
+	};
+	const kShort = Math.min(8, n - 1);
+	const kLong = Math.min(20, n - 1);
+	return checkWindow(kShort) && checkWindow(kLong);
+}
+
+// QUADPACK dqk15 Gauss-Kronrod G7-K15 abscissae and weights on [-1, 1]
+const GK_XGK: readonly number[] = [
+	0.99145537112081264,
+	0.94910791234275852,
+	0.86486442335976907,
+	0.74153118559939444,
+	0.58608723546769113,
+	0.40584515137739717,
+	0.20778495500789847,
+	0.0,
+];
+
+const GK_WGK: readonly number[] = [
+	0.022935322010529225,
+	0.063092092629978553,
+	0.10479001032225018,
+	0.14065325971552592,
+	0.16900472663926790,
+	0.19035057806478541,
+	0.20443294007529889,
+	0.20948214108472783,
+];
+
+const GK_WG: readonly number[] = [
+	0.12948496616886969,
+	0.27970539148927667,
+	0.38183005050511894,
+	0.41795918367346939,
+];
+
+interface GkPanel {
+	lo: number;
+	hi: number;
+	val: number;
+	absVal: number;
+	err: number;
+}
+
 export function evaluateMathRequest(request: MathRequest, signal?: AbortSignal): MathResult {
 	assertNotAborted(signal);
 	if (!request || typeof request !== "object") {
@@ -791,8 +1073,12 @@ export function evaluateMathRequest(request: MathRequest, signal?: AbortSignal):
 	}
 
 	const mode: MathMode = request.mode ?? "eval";
-	if (mode !== "eval" && mode !== "solve_root" && mode !== "integrate") {
+	if (mode !== "eval" && mode !== "solve_root" && mode !== "integrate" && mode !== "convert_unit") {
 		throw new Error(`Ismeretlen számítási mód: "${String(mode)}".`);
+	}
+
+	if (mode !== "convert_unit" && (request.fromUnit !== undefined || request.toUnit !== undefined)) {
+		throw new Error("A fromUnit és toUnit paraméterek csak mode: 'convert_unit' módban használhatók.");
 	}
 
 	const ast = parseExpression(request.expression);
@@ -812,6 +1098,37 @@ export function evaluateMathRequest(request: MathRequest, signal?: AbortSignal):
 			formatted: formatNumberPair(value),
 			constantsUsed,
 			varsUsed,
+		};
+	}
+
+	if (mode === "convert_unit") {
+		if (typeof request.fromUnit !== "string" || request.fromUnit.trim().length === 0) {
+			throw new Error("A convert_unit módhoz kötelező nem üres fromUnit paraméter.");
+		}
+		if (typeof request.toUnit !== "string" || request.toUnit.trim().length === 0) {
+			throw new Error("A convert_unit módhoz kötelező nem üres toUnit paraméter.");
+		}
+		const budget: StepBudget = { steps: 0, limit: MAX_EVAL_STEPS };
+		const tracker: EvalTracker = { constantsUsed, varsUsed };
+		const rawInput = evaluateAst(ast, userVars, budget, tracker);
+		const inputValue = normalizeZero(rawInput);
+		const conv = convertUnitValue(inputValue, request.fromUnit, request.toUnit);
+		return {
+			mode: "convert_unit",
+			expression: request.expression,
+			value: conv.value,
+			formatted: formatNumberPair(conv.value),
+			constantsUsed,
+			varsUsed,
+			inputValue,
+			inputFormatted: formatNumberPair(inputValue),
+			fromUnit: conv.fromUnit,
+			toUnit: conv.toUnit,
+			siCanonical: conv.siCanonical,
+			dimension: conv.dimension,
+			dimensionVector: conv.dimensionVector,
+			...(conv.conversionFactor !== undefined ? { conversionFactor: conv.conversionFactor } : {}),
+			...(conv.isAffine ? { isAffine: true } : {}),
 		};
 	}
 
@@ -836,29 +1153,14 @@ export function evaluateMathRequest(request: MathRequest, signal?: AbortSignal):
 		if (!Number.isInteger(maxIterations) || maxIterations < 1 || maxIterations > MAX_SOLVE_ITERATIONS) {
 			throw new Error(`A maxIterations 1 és ${MAX_SOLVE_ITERATIONS} közötti egész szám legyen.`);
 		}
-		const tolerance = request.tolerance ?? DEFAULT_SOLVE_TOLERANCE;
-		if (
-			typeof tolerance !== "number" ||
-			!Number.isFinite(tolerance) ||
-			tolerance < MIN_SOLVE_TOLERANCE ||
-			tolerance > MAX_SOLVE_TOLERANCE
-		) {
-			throw new Error(
-				`A tolerance ${MIN_SOLVE_TOLERANCE} és ${MAX_SOLVE_TOLERANCE} közötti véges szám legyen.`,
-			);
-		}
+		const tolerance = validateTolerance(request.tolerance, DEFAULT_SOLVE_TOLERANCE);
 
 		let a = lower;
 		let b = upper;
 		let fa = evalAt(a);
 		let fb = evalAt(b);
 
-		const safeWidth = (lo: number, hi: number): number => {
-			const w = hi - lo;
-			return Number.isFinite(w) ? w : Number.MAX_VALUE;
-		};
-
-		if (Math.abs(fa) <= tolerance) {
+		if (fa === 0) {
 			const val = normalizeZero(a);
 			return {
 				mode: "solve_root",
@@ -870,13 +1172,13 @@ export function evaluateMathRequest(request: MathRequest, signal?: AbortSignal):
 				variable,
 				lower,
 				upper,
-				residual: normalizeZero(fa),
+				residual: 0,
 				iterations: 0,
 				bracketWidth: safeWidth(a, b),
 				converged: true,
 			};
 		}
-		if (Math.abs(fb) <= tolerance) {
+		if (fb === 0) {
 			const val = normalizeZero(b);
 			return {
 				mode: "solve_root",
@@ -888,7 +1190,7 @@ export function evaluateMathRequest(request: MathRequest, signal?: AbortSignal):
 				variable,
 				lower,
 				upper,
-				residual: normalizeZero(fb),
+				residual: 0,
 				iterations: 0,
 				bracketWidth: safeWidth(a, b),
 				converged: true,
@@ -899,6 +1201,13 @@ export function evaluateMathRequest(request: MathRequest, signal?: AbortSignal):
 			throw new Error("Nincs előjelváltás az intervallum végpontjai között (f(lower) és f(upper) azonos előjelű).");
 		}
 
+		const initialWidth = safeWidth(a, b);
+		const fInitScale = Math.max(Math.abs(fa), Math.abs(fb));
+		const xTol = (x: number): number => 0.5 * tolerance * Math.max(Math.abs(x), Math.min(1, initialWidth));
+		const fTol = tolerance * Math.min(fInitScale, 1);
+		const scaleResidTol = Math.max(fTol, 64 * Number.EPSILON * fInitScale, tolerance * fInitScale);
+		const spanHistory: number[] = [safeSpan(fa, fb)];
+
 		let mid = a;
 		let fm = fa;
 		let iterations = 0;
@@ -906,13 +1215,16 @@ export function evaluateMathRequest(request: MathRequest, signal?: AbortSignal):
 		for (let iter = 1; iter <= maxIterations; iter += 1) {
 			assertNotAborted(signal);
 			iterations = iter;
-			mid = (a < 0) !== (b < 0) ? (a + b) / 2 : a + (b - a) / 2;
+			mid = safeMidpoint(a, b);
 
 			if (mid === a || mid === b) {
 				const pickA = Math.abs(fa) <= Math.abs(fb);
 				const bestX = normalizeZero(pickA ? a : b);
 				const bestF = normalizeZero(pickA ? fa : fb);
 				const width = safeWidth(a, b);
+				const currentSpan = safeSpan(fa, fb);
+				const converged =
+					hasContinuousShrink(spanHistory, currentSpan, fTol, fInitScale) && Math.abs(bestF) <= scaleResidTol;
 				return {
 					mode: "solve_root",
 					expression: request.expression,
@@ -926,12 +1238,18 @@ export function evaluateMathRequest(request: MathRequest, signal?: AbortSignal):
 					residual: bestF,
 					iterations,
 					bracketWidth: width,
-					converged: Math.abs(bestF) <= tolerance || width <= tolerance,
+					converged,
+					...(converged
+						? {}
+						: {
+								warning:
+									"Szakadás, pólus vagy lebegőpontos stagnálás gyanúja: a maradék nem tart nullához az intervallum zsugorodásával.",
+							}),
 				};
 			}
 
 			fm = evalAt(mid);
-			if (Math.abs(fm) <= tolerance) {
+			if (fm === 0) {
 				const val = normalizeZero(mid);
 				return {
 					mode: "solve_root",
@@ -943,7 +1261,7 @@ export function evaluateMathRequest(request: MathRequest, signal?: AbortSignal):
 					variable,
 					lower,
 					upper,
-					residual: normalizeZero(fm),
+					residual: 0,
 					iterations,
 					bracketWidth: safeWidth(a, b),
 					converged: true,
@@ -957,27 +1275,73 @@ export function evaluateMathRequest(request: MathRequest, signal?: AbortSignal):
 				b = mid;
 				fb = fm;
 			}
+
+			const currentSpan = safeSpan(fa, fb);
+			spanHistory.push(currentSpan);
+			const width = safeWidth(a, b);
+
+			if (
+				width <= xTol(mid) &&
+				Math.abs(fm) <= fTol &&
+				hasContinuousShrink(spanHistory, currentSpan, fTol, fInitScale)
+			) {
+				const val = normalizeZero(mid);
+				return {
+					mode: "solve_root",
+					expression: request.expression,
+					value: val,
+					formatted: formatNumberPair(val),
+					constantsUsed,
+					varsUsed,
+					variable,
+					lower,
+					upper,
+					residual: normalizeZero(fm),
+					iterations,
+					bracketWidth: width,
+					converged: true,
+				};
+			}
 		}
 
-		const val = normalizeZero(mid);
+		let bestRawX = mid;
+		let bestRawF = fm;
+		if (Math.abs(fa) < Math.abs(bestRawF)) {
+			bestRawX = a;
+			bestRawF = fa;
+		}
+		if (Math.abs(fb) < Math.abs(bestRawF)) {
+			bestRawX = b;
+			bestRawF = fb;
+		}
+		const bestX = normalizeZero(bestRawX);
+		const bestF = normalizeZero(bestRawF);
+		const width = safeWidth(a, b);
+		const currentSpan = safeSpan(fa, fb);
+		const converged =
+			width <= xTol(bestX) &&
+			hasContinuousShrink(spanHistory, currentSpan, fTol, fInitScale) &&
+			Math.abs(bestF) <= scaleResidTol;
+
 		return {
 			mode: "solve_root",
 			expression: request.expression,
-			value: val,
-			formatted: formatNumberPair(val),
+			value: bestX,
+			formatted: formatNumberPair(bestX),
 			constantsUsed,
 			varsUsed,
 			variable,
 			lower,
 			upper,
-			residual: normalizeZero(fm),
+			residual: bestF,
 			iterations,
-			bracketWidth: safeWidth(a, b),
-			converged: Math.abs(fm) <= tolerance,
+			bracketWidth: width,
+			converged,
+			...(converged ? {} : { warning: "Elérte a maximális iterációszámot konvergencia nélkül." }),
 		};
 	}
 
-	// integrate (összetett Simpson-szabály)
+	// integrate (adaptív Gauss-Kronrod G7-K15)
 	if (lower > upper) {
 		throw new Error("Az integrate módhoz lower <= upper feltétel szükséges.");
 	}
@@ -987,9 +1351,11 @@ export function evaluateMathRequest(request: MathRequest, signal?: AbortSignal):
 			`Az integrate steps paraméterének ${MIN_INTEGRATE_STEPS} és ${MAX_INTEGRATE_STEPS} közötti páros egész számnak kell lennie.`,
 		);
 	}
+	const relTol = validateTolerance(request.tolerance, DEFAULT_INTEGRATE_TOLERANCE);
 
 	if (lower === upper) {
 		assertNotAborted(signal);
+		evalAt(lower);
 		return {
 			mode: "integrate",
 			expression: request.expression,
@@ -1001,21 +1367,106 @@ export function evaluateMathRequest(request: MathRequest, signal?: AbortSignal):
 			lower,
 			upper,
 			steps,
+			panels: 0,
+			errorEstimate: 0,
+			converged: true,
 		};
 	}
 
-	const h = (upper - lower) / steps;
-	let sum = evalAt(lower) + evalAt(upper);
-	for (let i = 1; i < steps; i += 1) {
+	const evalPanel = (lo: number, hi: number): GkPanel => {
 		assertNotAborted(signal);
-		const x = lower + i * h;
-		const fx = evalAt(x);
-		sum += (i % 2 === 1 ? 4 : 2) * fx;
+		const center = safeMidpoint(lo, hi);
+		const halfLen = 0.5 * hi - 0.5 * lo;
+		const absHalfLen = Math.abs(halfLen);
+
+		const fc = evalAt(center);
+		let resG7 = GK_WG[3]! * fc;
+		let resK15 = GK_WGK[7]! * fc;
+		let absK15 = GK_WGK[7]! * Math.abs(fc);
+
+		for (let j = 0; j < 7; j += 1) {
+			const absc = halfLen * GK_XGK[j]!;
+			const f1 = evalAt(center - absc);
+			const f2 = evalAt(center + absc);
+			const fsum = f1 + f2;
+			resK15 += GK_WGK[j]! * fsum;
+			absK15 += GK_WGK[j]! * (Math.abs(f1) + Math.abs(f2));
+			if ((j & 1) === 1) {
+				resG7 += GK_WG[(j - 1) >> 1]! * fsum;
+			}
+		}
+
+		const val = resK15 * halfLen;
+		const errRaw = Math.abs(resK15 - resG7) * absHalfLen;
+		const err = Number.isFinite(errRaw) ? errRaw : Number.MAX_VALUE;
+		const absValRaw = absK15 * absHalfLen;
+		const absVal = Number.isFinite(absValRaw) ? absValRaw : Number.MAX_VALUE;
+		return { lo, hi, val, absVal, err };
+	};
+
+	const step = upper / 3 - lower / 3;
+	const p1 = lower + step;
+	const p2 = upper - step;
+	const maxPanels = Math.max(3, Math.floor(steps / 2));
+
+	const activePanels: GkPanel[] = [evalPanel(lower, p1), evalPanel(p1, p2), evalPanel(p2, upper)];
+	let evaluatedPanels = 3;
+
+	let totalVal = 0;
+	let totalAbsVal = 0;
+	let totalError = 0;
+
+	const recomputeTotals = (): void => {
+		let sumVal = 0;
+		let sumAbs = 0;
+		let sumErr = 0;
+		for (let i = 0; i < activePanels.length; i += 1) {
+			const p = activePanels[i]!;
+			sumVal += p.val;
+			sumAbs += p.absVal;
+			sumErr += p.err;
+		}
+		totalVal = sumVal;
+		totalAbsVal = Number.isFinite(sumAbs) ? sumAbs : Number.MAX_VALUE;
+		totalError = Number.isFinite(sumErr) ? sumErr : Number.MAX_VALUE;
+	};
+
+	const isConverged = (): boolean => {
+		const integralScale = Math.max(Math.abs(totalVal), totalAbsVal);
+		const targetErr = Math.max(relTol, 64 * Number.EPSILON) * integralScale;
+		return Number.isFinite(totalError) && Number.isFinite(totalVal) && totalError <= targetErr;
+	};
+
+	recomputeTotals();
+
+	while (!isConverged() && evaluatedPanels + 2 <= maxPanels) {
+		let worstIdx = -1;
+		let worstErr = -1;
+		for (let i = 0; i < activePanels.length; i += 1) {
+			const p = activePanels[i]!;
+			const mid = safeMidpoint(p.lo, p.hi);
+			if (mid === p.lo || mid === p.hi) continue;
+			if (p.err > worstErr) {
+				worstErr = p.err;
+				worstIdx = i;
+			}
+		}
+		if (worstIdx === -1) break;
+
+		const target = activePanels[worstIdx]!;
+		const mid = safeMidpoint(target.lo, target.hi);
+		const leftPanel = evalPanel(target.lo, mid);
+		const rightPanel = evalPanel(mid, target.hi);
+		evaluatedPanels += 2;
+		activePanels[worstIdx] = leftPanel;
+		activePanels.push(rightPanel);
+		recomputeTotals();
 	}
 
-	const rawIntegral = (h / 3) * sum;
-	assertFinite(rawIntegral, "integrál eredménye");
-	const value = normalizeZero(rawIntegral);
+	assertFinite(totalVal, "integrál eredménye");
+	const value = normalizeZero(totalVal);
+	const converged = isConverged();
+	const errorEstimate = normalizeZero(totalError);
 
 	return {
 		mode: "integrate",
@@ -1028,5 +1479,14 @@ export function evaluateMathRequest(request: MathRequest, signal?: AbortSignal):
 		lower,
 		upper,
 		steps,
+		panels: evaluatedPanels,
+		errorEstimate,
+		converged,
+		...(converged
+			? {}
+			: {
+					warning:
+						"Az adaptív integrálás nem konvergált a megadott kereten belül (túl gyorsan oszcilláló vagy szinguláris integrandus); a becsült érték nem hitelesített.",
+				}),
 	};
 }
