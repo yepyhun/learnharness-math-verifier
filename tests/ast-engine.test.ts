@@ -1,7 +1,13 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { evaluateMathRequest, parseExpression } from "../src/ast-engine.ts";
-import { BUILTIN_CONSTANTS, formatNumberPair, formatScientificSuffix } from "../src/constants.ts";
+import {
+	BUILTIN_CONSTANTS,
+	formatCompactNumber,
+	formatNumberPair,
+	formatScientificSuffix,
+	shouldShowScientificSuffix,
+} from "../src/constants.ts";
 
 function assertApprox(actual: number, expected: number, eps = 1e-9, label?: string): void {
 	const diff = Math.abs(actual - expected);
@@ -492,6 +498,37 @@ describe("EARS-FIX-01..05: v1.1.0 numerikus megbízhatósági és audit-regressz
 			"(Infinity)",
 		);
 		assert.equal(formatScientificSuffix(Number.NaN, formatNumberPair(Number.NaN)), "(NaN)");
+
+		// v1.2.1: formatCompactNumber és shouldShowScientificSuffix határesetek
+		assert.equal(formatCompactNumber(0), "0");
+		assert.equal(formatCompactNumber(-0), "0");
+		assert.equal(formatCompactNumber(20), "20");
+		assert.equal(formatCompactNumber(310.15), "310.15");
+		assert.equal(formatCompactNumber(9.80665), "9.80665");
+		assert.equal(formatCompactNumber(0.1 + 0.2), "0.3");
+		assert.equal(formatCompactNumber(2.0000000000000004), "2");
+		assert.equal(formatCompactNumber(1 / 3), "0.333333");
+		assert.equal(formatCompactNumber(Math.PI), "3.14159");
+		assert.equal(formatCompactNumber(5e-7), "5e-7");
+		assert.equal(formatCompactNumber(299792458), "299792458");
+		assert.equal(formatCompactNumber(1000000000001), "1000000000001");
+		assert.equal(formatCompactNumber(Number.MAX_VALUE), "1.79769e+308");
+		assert.equal(formatCompactNumber(Number.NaN), "NaN");
+		assert.equal(formatCompactNumber(Number.POSITIVE_INFINITY), "Infinity");
+
+		assert.equal(shouldShowScientificSuffix(0), false);
+		assert.equal(shouldShowScientificSuffix(-0), false);
+		assert.equal(shouldShowScientificSuffix(0.001), false);
+		assert.equal(shouldShowScientificSuffix(20), false);
+		assert.equal(shouldShowScientificSuffix(99999), false);
+		assert.equal(shouldShowScientificSuffix(-99999), false);
+		assert.equal(shouldShowScientificSuffix(0.000999), true);
+		assert.equal(shouldShowScientificSuffix(-5e-7), true);
+		assert.equal(shouldShowScientificSuffix(100000), true);
+		assert.equal(shouldShowScientificSuffix(-1e5), true);
+		assert.equal(shouldShowScientificSuffix(6.62607015e-34), true);
+		assert.equal(shouldShowScientificSuffix(Number.NaN), false);
+		assert.equal(shouldShowScientificSuffix(Number.POSITIVE_INFINITY), false);
 	});
 
 	it("EARS-FIX-05 (engine): deg2rad(1e308)/rad2deg(1e306) overflow-mentes és tokenize elutasítja a nem-zérus alulcsordulást", () => {

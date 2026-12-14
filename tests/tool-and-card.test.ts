@@ -143,7 +143,7 @@ describe("EARS-05: Host v0.7.0 backend integráció, valódi séma-validáció �
 		assert.equal(instructions.length, 1);
 		assert.deepEqual(instructions[0]!.agents, ["teacher", "practice"]);
 		assert.equal(instructions[0]!.text, MATH_INSTRUCTIONS);
-		assert.equal(instructions[0]!.text.split("\n").length, 4);
+		assert.equal(instructions[0]!.text.split("\n").length, 5);
 		assert.ok(instructions[0]!.text.includes("convert_unit"));
 		assert.ok(instructions[0]!.text.includes("toUnit: 'SI'"));
 		assert.ok(instructions[0]!.text.includes("E = h*c/λ"));
@@ -361,7 +361,12 @@ describe("EARS-05: Host v0.7.0 backend integráció, valódi séma-validáció �
 			});
 			const txt = container.collectText();
 			assert.ok(txt.includes("gyök"), "solve_root módnak gyök címkét kell mutatnia");
-			assert.ok(txt.includes("1.41421356237"));
+			assert.ok(txt.includes("1.41421"), `Kompakt érték a fejlécben: ${txt}`);
+			const rootBtn = container.findByTag("button")[0];
+			assert.ok(rootBtn, "Részletek gomb kötelező");
+			rootBtn.click();
+			const rootExpanded = container.collectText();
+			assert.ok(rootExpanded.includes("1.4142135623730951"), `Pontos érték Részletekben: ${rootExpanded}`);
 		}
 
 		// 4) output-error
@@ -552,7 +557,30 @@ describe("EARS-05: Host v0.7.0 backend integráció, valódi séma-validáció �
 			});
 			const fallbackTxt = fallbackContainer.collectText();
 			assert.ok(fallbackTxt.includes("4"));
-			assert.ok(fallbackTxt.includes("(4.000000e+0)"));
+			assert.equal(fallbackContainer.findByClass("mv-sci").length, 0);
+			const fallbackBtn = fallbackContainer.findByTag("button")[0];
+			assert.ok(fallbackBtn);
+			fallbackBtn.click();
+			assert.ok(fallbackContainer.collectText().includes("4.000000e+0"));
+
+			// details.value nélküli fallback kis tudományos nagyságrenddel -> .mv-sci megjelenik
+			const sciFallbackContainer = new FakeElement("div");
+			const acSciFallback = new AbortController();
+			mount(sciFallbackContainer as unknown as HTMLElement, {
+				toolName: "math_calculate",
+				toolCallId: "tc-fallback-sci",
+				input: { expression: "5.5e-7" },
+				state: "output-available",
+				output: {
+					mode: "eval",
+					expression: "5.5e-7",
+					formatted: { decimal: "5.5e-7", scientific: "5.500000e-7" },
+				},
+				signal: acSciFallback.signal,
+			});
+			const sciFallbackTxt = sciFallbackContainer.collectText();
+			assert.ok(sciFallbackTxt.includes("5.5e-7"));
+			assert.ok(sciFallbackTxt.includes("(5.500000e-7)"));
 		} finally {
 			if (typeof disposeFrontend === "function") disposeFrontend();
 		}
@@ -753,6 +781,195 @@ describe("EARS-05: Host v0.7.0 backend integráció, valódi séma-validáció �
 			}
 		} finally {
 			if (typeof disposeFrontend === "function") disposeFrontend();
+		}
+	});
+
+	it("v1.2.1 UX: kompakt kártya-formázás (tiszta LHS/RHS, szelektív tudományos jelölés, teljes pontosság Részletekben és LLM szövegben)", async () => {
+		const toolRegs: PluginTools[] = [];
+		const disposeBackend = activateBackend({
+			registerInstructions: () => () => undefined,
+			registerTools(item: PluginTools) {
+				toolRegs.push(item);
+				return () => undefined;
+			},
+		} as unknown as PluginBackendContext);
+
+		installFakeDocument();
+		const renderers: PluginToolRenderer[] = [];
+		const disposeFrontend = activateFrontend({
+			registerToolRenderer(r: PluginToolRenderer) {
+				renderers.push(r);
+				return () => undefined;
+			},
+		} as unknown as PluginFrontendContext);
+
+		try {
+			const tool = toolRegs[0]!.create({ chatId: "c-ux", agent: "teacher" })[0]!;
+			const mount = renderers[0]!.mount;
+
+			const renderToolCall = async (id: string, input: Record<string, unknown>) => {
+				const out = await tool.execute(id, input);
+				const container = new FakeElement("div");
+				const ac = new AbortController();
+				mount(container as unknown as HTMLElement, {
+					toolName: "math_calculate",
+					toolCallId: id,
+					input,
+					state: "output-available",
+					result: {
+						content: out.content,
+						isError: false,
+						details: out.details,
+					},
+					signal: ac.signal,
+				});
+				return {
+					toolText: (out.content[0] as { text: string }).text,
+					container,
+					collapsedText: container.collectText(),
+				};
+			};
+
+			// 1) 1/3 h -> min: tiszta "1/3 h = 20 min", nincs 16 jegyű float és nincs (2.000000e+1) a fejlécben
+			{
+				const { toolText, container, collapsedText } = await renderToolCall("ux-1", {
+					mode: "convert_unit",
+					expression: "1/3",
+					fromUnit: "h",
+					toUnit: "min",
+				});
+				// LLM kimenet veszteségmentes marad
+				assert.ok(toolText.includes("0.3333333333333333"), `LLM szöveg maradjon pontos: ${toolText}`);
+				assert.ok(toolText.includes("(2.000000e+1)"), `LLM szövegben maradjon a tudományos alak: ${toolText}`);
+
+				// Fejléc tiszta
+				assert.ok(collapsedText.includes("1/3 h"), `LHS legyen "1/3 h": ${collapsedText}`);
+				assert.ok(collapsedText.includes("20 min"), `RHS legyen "20 min": ${collapsedText}`);
+				assert.equal(collapsedText.includes("0.3333333333333333"), false, `Ne legyen 16 jegyű float a fejlécben: ${collapsedText}`);
+				assert.equal(container.findByClass("mv-sci").length, 0, `Hétköznapi skálán ne legyen .mv-sci: ${collapsedText}`);
+				assert.equal(collapsedText.includes("2.000000e+1"), false, `Ne legyen (2.000000e+1) a fejlécben: ${collapsedText}`);
+
+				// Részletekben a teljes pontosság + tudományos alak elérhető
+				const btn = container.findByTag("button")[0];
+				assert.ok(btn, "Részletek gomb kötelező");
+				btn.click();
+				const expanded = container.collectText();
+				assert.ok(expanded.includes("0.3333333333333333"), `Részletekben maradjon meg a pontos bemenet: ${expanded}`);
+				assert.ok(expanded.includes("2.000000e+1"), `Részletekben maradjon meg a tudományos alak: ${expanded}`);
+				assert.ok(expanded.includes("dimenzió: [T]"));
+			}
+
+			// 2) 0.3333333333333333 h -> min: csupasz hosszú float literál kompakt formázása fejlécben, pontos a Részletekben
+			{
+				const { container, collapsedText } = await renderToolCall("ux-2", {
+					mode: "convert_unit",
+					expression: "0.3333333333333333",
+					fromUnit: "h",
+					toUnit: "min",
+				});
+				assert.ok(collapsedText.includes("0.333333 h"), `Kompakt LHS várt: ${collapsedText}`);
+				assert.ok(collapsedText.includes("20 min"), `Kompakt RHS várt: ${collapsedText}`);
+				assert.equal(collapsedText.includes("0.3333333333333333"), false, `Ne maradjon 16 jegyű literál a fejlécben: ${collapsedText}`);
+				assert.equal(container.findByClass("mv-sci").length, 0);
+
+				const btn = container.findByTag("button")[0];
+				assert.ok(btn);
+				btn.click();
+				const expanded = container.collectText();
+				assert.ok(expanded.includes("0.3333333333333333"), `Részletekben a teljes literál maradjon meg: ${expanded}`);
+				assert.ok(expanded.includes("2.000000e+1"));
+			}
+
+			// 3) 2.0000000000000004 h -> min: lebegőpontos zaj kiszűrése fejlécben
+			{
+				const { container, collapsedText } = await renderToolCall("ux-3", {
+					mode: "convert_unit",
+					expression: "2.0000000000000004",
+					fromUnit: "h",
+					toUnit: "min",
+				});
+				assert.ok(collapsedText.includes("2 h"), `Zajmentes LHS várt: ${collapsedText}`);
+				assert.ok(collapsedText.includes("120 min"), `Zajmentes RHS várt: ${collapsedText}`);
+				assert.equal(collapsedText.includes("2.0000000000000004"), false);
+				assert.equal(container.findByClass("mv-sci").length, 0);
+
+				const btn = container.findByTag("button")[0];
+				assert.ok(btn);
+				btn.click();
+				const expanded = container.collectText();
+				assert.ok(expanded.includes("2.0000000000000004"));
+			}
+
+			// 4) 500 nm -> m (|v| = 5e-7 < 1e-3): tudományos utótag látható marad
+			{
+				const { container, collapsedText } = await renderToolCall("ux-4", {
+					mode: "convert_unit",
+					expression: "500",
+					fromUnit: "nm",
+					toUnit: "m",
+				});
+				assert.ok(collapsedText.includes("500 nm"));
+				assert.ok(collapsedText.includes("5e-7 m"));
+				assert.equal(container.findByClass("mv-sci").length, 1, `Kis nagyságrendnél (< 1e-3) kötelező a .mv-sci: ${collapsedText}`);
+				assert.ok(collapsedText.includes("(5.000000e-7)"));
+			}
+
+			// 5) 2 + 2 = 4: nincs .mv-sci a fejlécben, Részletekben elérhető
+			{
+				const { container, collapsedText } = await renderToolCall("ux-5", {
+					expression: "2 + 2",
+				});
+				assert.ok(collapsedText.includes("2 + 2"));
+				assert.ok(collapsedText.includes("4"));
+				assert.equal(container.findByClass("mv-sci").length, 0, `2 + 2 = 4 esetén ne legyen .mv-sci: ${collapsedText}`);
+				assert.equal(collapsedText.includes("4.000000e+0"), false);
+
+				const btn = container.findByTag("button")[0];
+				assert.ok(btn);
+				btn.click();
+				const expanded = container.collectText();
+				assert.ok(expanded.includes("4.000000e+0"));
+			}
+
+			// 6) 1 / 3 és 0.1 + 0.2: kompakt fejléc, teljes pontosság Részletekben és LLM szövegben
+			{
+				const rThird = await renderToolCall("ux-6a", { expression: "1 / 3" });
+				assert.ok(rThird.toolText.includes("0.3333333333333333"));
+				assert.ok(rThird.collapsedText.includes("0.333333"), `1/3 kompakt fejléc várt: ${rThird.collapsedText}`);
+				assert.equal(rThird.collapsedText.includes("0.3333333333333333"), false);
+				assert.equal(rThird.container.findByClass("mv-sci").length, 0);
+				const btnThird = rThird.container.findByTag("button")[0];
+				assert.ok(btnThird);
+				btnThird.click();
+				const expThird = rThird.container.collectText();
+				assert.ok(expThird.includes("0.3333333333333333"));
+				assert.ok(expThird.includes("3.333333e-1"));
+
+				const rFloatNoise = await renderToolCall("ux-6b", { expression: "0.1 + 0.2" });
+				assert.ok(rFloatNoise.toolText.includes("0.30000000000000004"));
+				assert.equal(rFloatNoise.container.findByClass("mv-val")[0]?.textContent, "0.3");
+				assert.equal(rFloatNoise.container.findByClass("mv-sci").length, 0);
+				const btnNoise = rFloatNoise.container.findByTag("button")[0];
+				assert.ok(btnNoise);
+				btnNoise.click();
+				assert.ok(rFloatNoise.container.collectText().includes("0.30000000000000004"));
+			}
+
+			// 7) Küszöbértékek: 0, 0.001, 99999 -> nincs .mv-sci; 0.000999, 100000, h -> van .mv-sci
+			for (const expr of ["0", "0.001", "99999"]) {
+				const r = await renderToolCall(`ux-nosc-${expr}`, { expression: expr });
+				assert.equal(r.container.findByClass("mv-sci").length, 0, `${expr}: nem kell .mv-sci`);
+			}
+			for (const expr of ["0.000999", "100000", "h"]) {
+				const r = await renderToolCall(`ux-sci-${expr}`, { expression: expr });
+				assert.equal(r.container.findByClass("mv-sci").length, 1, `${expr}: kötelező .mv-sci`);
+			}
+
+			// 8) MATH_INSTRUCTIONS tartalmazza a triviális fejszámolás elkerülésére vonatkozó útmutatást
+			assert.ok(/triviális/i.test(MATH_INSTRUCTIONS), "MATH_INSTRUCTIONS említse a triviális hétköznapi számolás elkerülését");
+		} finally {
+			if (typeof disposeFrontend === "function") disposeFrontend();
+			disposeBackend();
 		}
 	});
 });

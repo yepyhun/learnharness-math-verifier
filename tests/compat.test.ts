@@ -34,7 +34,7 @@ describe("EARS-06: 0-dep build, host parsePluginManifest, statikus biztonsági &
 
 		const parsedSrc = parsePluginManifest(srcManifest, "math-verifier", "0.7.0");
 		assert.equal(parsedSrc.id, "math-verifier");
-		assert.equal(parsedSrc.version, "1.2.0");
+		assert.equal(parsedSrc.version, "1.2.1");
 		assert.equal(parsedSrc.apiVersion, 1);
 		assert.equal(parsedSrc.main, "main.js");
 		assert.equal(parsedSrc.backend, "backend.cjs");
@@ -47,7 +47,7 @@ describe("EARS-06: 0-dep build, host parsePluginManifest, statikus biztonsági &
 	it("statikus biztonsági & adatvédelmi szkenner: 0 tiltott sink, 0 külső dep, 0 Node builtin, 0 személyes adat", () => {
 		const pkg = JSON.parse(fs.readFileSync(path.join(PROJECT_ROOT, "package.json"), "utf8"));
 		assert.deepEqual(pkg.dependencies ?? {}, {});
-		assert.equal(pkg.version, "1.2.0");
+		assert.equal(pkg.version, "1.2.1");
 
 		const buildScript = fs.readFileSync(path.join(PROJECT_ROOT, "scripts", "build.mjs"), "utf8");
 		assert.ok(

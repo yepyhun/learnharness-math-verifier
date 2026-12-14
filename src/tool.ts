@@ -17,6 +17,7 @@ export const MATH_AGENT_KINDS: readonly PluginAgentKind[] = ["teacher", "practic
 
 export const MATH_INSTRUCTIONS = [
 	"Numerikus számítások, képletek, hatványok, logaritmusok, mértékegység-átszámítások, gyökök és integrálok eredményét és mintamegoldását mindig ellenőrizd a math_calculate eszközzel — ne számolj fejből.",
+	"Nem kvantitatív témákban ne hívd a math_calculate eszközt triviális hétköznapi fejszámolásra vagy nyilvánvaló idő-/darabszám-tényekre (pl. 1/3 óra = 20 perc, egyszerű darabszámok).",
 	"Ha adott konstanshoz közelítő értéket használsz (pl. c = 3e8 vagy g0 = 9.81), add át explicit a vars paraméterben, különben a pontos SI alapállandók érvényesülnek.",
 	"Vegyes vagy nem-SI mértékegységek (pl. nm, Å, eV, mmHg, cP, °C, L, Ci, Gy, Sv, M, rpm, arcmin) esetén számítás előtt váltsd át az adatokat SI-re a math_calculate (mode: 'convert_unit', fromUnit, toUnit — vagy toUnit: 'SI') móddal; ΔT-hez K-t, Celsius/Fahrenheithez °C/°F vagy degC/degF-et használj (C = coulomb, rad = radián).",
 	"Ha a convert_unit dimenzióhibával utasít el két mennyiséget (pl. nm vs eV, eV vs kJ/mol vagy Hz vs rad/s), ne kényszeríts átszámítást, hanem alkalmazd a megfelelő fizikai összefüggést (pl. E = h*c/λ, N_A, ω = 2*pi*f).",

@@ -1,12 +1,79 @@
 import type { PluginToolRenderProps } from "learnharness-plugin-api";
 import type { MathMode, MathResult, UsedConstant, UsedVar } from "./ast-engine.ts";
-import { formatNumberPair, formatScientificSuffix } from "./constants.ts";
+import {
+	formatCompactNumber,
+	formatNumberPair,
+	formatScientificSuffix,
+	shouldShowScientificSuffix,
+} from "./constants.ts";
 
 interface ToolInputSummary {
 	expression?: string;
 	mode?: MathMode;
 	fromUnit?: string;
 	toUnit?: string;
+}
+
+interface OutputDisplay {
+	compactDecimal: string;
+	exactDecimal: string;
+	sciSuffix: string;
+	showSciInHeader: boolean;
+	valueTruncated: boolean;
+}
+
+const BARE_NUMERIC_LITERAL_PATTERN = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/;
+
+function isBareNumericLiteral(expr: string): boolean {
+	return BARE_NUMERIC_LITERAL_PATTERN.test(expr);
+}
+
+function resolveUnitLhsValue(expr: string, details: Partial<MathResult> | null): string {
+	const trimmed = expr.trim();
+	if (trimmed.length > 0 && !isBareNumericLiteral(trimmed)) {
+		return trimmed;
+	}
+	if (details !== null && typeof details.inputValue === "number") {
+		return formatCompactNumber(details.inputValue);
+	}
+	if (details?.inputFormatted?.decimal) {
+		const parsed = Number(details.inputFormatted.decimal);
+		return Number.isFinite(parsed) ? formatCompactNumber(parsed) : details.inputFormatted.decimal;
+	}
+	if (trimmed.length > 0) {
+		const parsed = Number(trimmed);
+		return Number.isFinite(parsed) ? formatCompactNumber(parsed) : trimmed;
+	}
+	return "";
+}
+
+function resolveOutputDisplay(details: Partial<MathResult> | null): OutputDisplay | null {
+	if (!details) return null;
+	const hasNumericValue = typeof details.value === "number";
+	const formatted = hasNumericValue ? formatNumberPair(details.value!) : details.formatted;
+	if (!formatted) return null;
+
+	const fallbackNum = hasNumericValue ? details.value! : Number(formatted.decimal);
+	const hasFiniteNum = hasNumericValue || Number.isFinite(fallbackNum);
+	const compactDecimal = hasNumericValue
+		? formatCompactNumber(details.value!)
+		: Number.isFinite(fallbackNum)
+			? formatCompactNumber(fallbackNum)
+			: formatted.decimal;
+	const exactDecimal = formatted.decimal;
+	const sciSuffix = hasNumericValue
+		? formatScientificSuffix(details.value!, formatted)
+		: `(${formatted.scientific})`;
+	const showSciInHeader = hasFiniteNum ? shouldShowScientificSuffix(fallbackNum) : true;
+	const valueTruncated = compactDecimal !== exactDecimal;
+
+	return {
+		compactDecimal,
+		exactDecimal,
+		sciSuffix,
+		showSciInHeader,
+		valueTruncated,
+	};
 }
 
 function el(tag: string, className?: string, text?: string): HTMLElement {
@@ -61,8 +128,39 @@ function formatUnitPreview(expr: string, fromUnit?: string, toUnit?: string): st
 	return left;
 }
 
-function buildDetailItems(details: Partial<MathResult>): string[] {
+function buildDetailItems(
+	details: Partial<MathResult>,
+	display: OutputDisplay | null,
+	unitLhsVal: string,
+	fromUnit?: string,
+	toUnit?: string,
+): string[] {
 	const items: string[] = [];
+
+	if (details.mode === "convert_unit") {
+		const exactInput =
+			typeof details.inputValue === "number"
+				? formatNumberPair(details.inputValue).decimal
+				: details.inputFormatted?.decimal;
+		if (exactInput && exactInput !== unitLhsVal) {
+			items.push(`bemenet: ${fromUnit ? `${exactInput} ${fromUnit}` : exactInput}`);
+		}
+	}
+
+	if (display) {
+		const unitPart = details.mode === "convert_unit" && toUnit ? ` ${toUnit}` : "";
+		if (display.valueTruncated && !display.showSciInHeader) {
+			items.push(`pontos: ${display.exactDecimal}${unitPart} ${display.sciSuffix}`);
+		} else if (display.valueTruncated) {
+			items.push(`pontos: ${display.exactDecimal}${unitPart}`);
+		} else if (!display.showSciInHeader) {
+			const sciCore =
+				display.sciSuffix.startsWith("(") && display.sciSuffix.endsWith(")")
+					? display.sciSuffix.slice(1, -1)
+					: display.sciSuffix;
+			items.push(`tudományos: ${sciCore}`);
+		}
+	}
 
 	if (details.mode === "solve_root") {
 		const v = details.variable ?? "x";
@@ -110,13 +208,6 @@ function buildDetailItems(details: Partial<MathResult>): string[] {
 			details.conversionFactor > 0
 		) {
 			items.push(`szorzó: ×${formatNumberPair(details.conversionFactor).decimal}`);
-		}
-		if (
-			details.expression &&
-			details.inputFormatted &&
-			details.expression.trim() !== details.inputFormatted.decimal
-		) {
-			items.push(`kifejezés: ${details.expression}`);
 		}
 	}
 
@@ -192,30 +283,28 @@ export function mountMathToolCard(container: HTMLElement, tool: PluginToolRender
 		}
 		if (badgeText) row.appendChild(el("span", "mv-badge", badgeText));
 		if (isWarn) row.appendChild(el("span", "mv-badge mv-badge-warn", "nem konvergált"));
+		const unitLhsVal = isUnitMode ? resolveUnitLhsValue(expr, details) : "";
 		if (isUnitMode) {
-			const lhsVal = details?.inputFormatted?.decimal ?? expr;
-			const lhsText = [lhsVal, fromUnit].filter((s): s is string => Boolean(s && s.length > 0)).join(" ");
+			const lhsText = [unitLhsVal, fromUnit].filter((s): s is string => Boolean(s && s.length > 0)).join(" ");
 			if (lhsText) row.appendChild(el("code", "mv-expr", lhsText));
 		} else if (expr) {
 			row.appendChild(el("code", "mv-expr", expr));
 		}
 		row.appendChild(el("span", "mv-eq", isWarn ? "≈" : "="));
 
-		const hasNumericValue = details !== null && typeof details.value === "number";
-		const formatted = hasNumericValue ? formatNumberPair(details.value!) : details?.formatted;
+		const display = resolveOutputDisplay(details);
 
-		if (formatted) {
-			const valText = isUnitMode && toUnit ? `${formatted.decimal} ${toUnit}` : formatted.decimal;
+		if (display) {
+			const valText = isUnitMode && toUnit ? `${display.compactDecimal} ${toUnit}` : display.compactDecimal;
 			row.appendChild(el("code", "mv-val", valText));
-			const sciText = hasNumericValue
-				? formatScientificSuffix(details.value!, formatted)
-				: `(${formatted.scientific})`;
-			row.appendChild(el("span", "mv-sci", sciText));
+			if (display.showSciInHeader) {
+				row.appendChild(el("span", "mv-sci", display.sciSuffix));
+			}
 		} else {
 			row.appendChild(el("span", "mv-muted", "Kész"));
 		}
 
-		const detailItems = details ? buildDetailItems(details) : [];
+		const detailItems = details ? buildDetailItems(details, display, unitLhsVal, fromUnit, toUnit) : [];
 		if (detailItems.length > 0) {
 			const toggleBtn = el("button", "mv-toggle", "Részletek");
 			toggleBtn.setAttribute("type", "button");

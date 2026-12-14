@@ -145,10 +145,44 @@ export function formatNumberPair(rawValue: number): FormattedNumberPair {
 	return { decimal, scientific };
 }
 
+export const COMPACT_SIGNIFICANT_DIGITS = 6;
+export const SCI_SUFFIX_MIN_ABS = 1e-3;
+export const SCI_SUFFIX_MAX_ABS = 1e5;
+
 export function formatScientificSuffix(rawValue: number, pair: FormattedNumberPair): string {
 	if (!Number.isFinite(rawValue)) {
 		return `(${pair.scientific})`;
 	}
 	const value = normalizeZero(rawValue);
 	return Number(pair.scientific) !== value ? `(≈ ${pair.scientific})` : `(${pair.scientific})`;
+}
+
+export function shouldShowScientificSuffix(rawValue: number): boolean {
+	if (!Number.isFinite(rawValue)) {
+		return false;
+	}
+	const value = normalizeZero(rawValue);
+	if (value === 0) {
+		return false;
+	}
+	const abs = Math.abs(value);
+	return abs < SCI_SUFFIX_MIN_ABS || abs >= SCI_SUFFIX_MAX_ABS;
+}
+
+export function formatCompactNumber(rawValue: number): string {
+	const value = normalizeZero(rawValue);
+	if (!Number.isFinite(value)) {
+		return String(value);
+	}
+	if (value === 0) {
+		return "0";
+	}
+	if (Number.isInteger(value) && Math.abs(value) <= Number.MAX_SAFE_INTEGER) {
+		return value.toString();
+	}
+	const rounded = Number(value.toPrecision(COMPACT_SIGNIFICANT_DIGITS));
+	if (!Number.isFinite(rounded)) {
+		return value.toString();
+	}
+	return normalizeZero(rounded).toString();
 }

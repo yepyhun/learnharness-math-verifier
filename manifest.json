@@ -2,7 +2,7 @@
 	"apiVersion": 1,
 	"id": "math-verifier",
 	"name": "Matematikai Ellenőrző",
-	"version": "1.2.0",
+	"version": "1.2.1",
 	"minAppVersion": "0.7.0",
 	"description": "0-függőséges Pure AST matematikai ellenőrző és determinisztikus SI mértékegység-átváltó motor tanító és gyakorló ágenseknek: IEEE-754 duplapontos aritmetika, 34 függvény, 21 CODATA 2022 SI alapállandó, 9D SI+szög mértékegység-átváltás (toUnit: 'SI'), skála-invariáns 1D gyökkeresés és adaptív Gauss–Kronrod (G7–K15) integrálás.",
 	"author": "LearnHarness Community",
